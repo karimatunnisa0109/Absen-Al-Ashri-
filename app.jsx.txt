@@ -1,0 +1,1205 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { 
+    Users, QrCode, FileText, Upload, Download, 
+    CheckCircle, XCircle, AlertCircle, Clock, 
+    Camera, Volume2, UserCheck, Activity, Printer, X, Image as ImageIcon, Cloud, CloudOff
+} from 'lucide-react';
+import { 
+    PieChart, Pie, Cell, Tooltip, Legend, ResponsiveContainer 
+} from 'recharts';
+
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, updateDoc, deleteDoc, onSnapshot, collection } from 'firebase/firestore';
+
+// Konfigurasi Firebase Milik Sekolah Anda
+const firebaseConfig = {
+  apiKey: "AIzaSyB904erC6XbVjKoLNAU9XIH-7CYSgsa8nU",
+  authDomain: "absen-al-ashri.firebaseapp.com",
+  databaseURL: "https://absen-al-ashri-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "absen-al-ashri",
+  storageBucket: "absen-al-ashri.firebasestorage.app",
+  messagingSenderId: "313012097634",
+  appId: "1:313012097634:web:9ed7960881661ffa2bb73b",
+  measurementId: "G-84SYYXW595"
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+const CLASSES = [
+    "X Abdurrahman Bin Auf", 
+    "X Muhammad Al-Fatih",
+    "XI Khalid Bin Walid", 
+    "XI Salman Al-Farisi"
+];
+
+export default function App() {
+    const [user, setUser] = useState(null);
+    const [isCloudSyncing, setIsCloudSyncing] = useState(false);
+
+    const [activeTab, setActiveTab] = useState('scanner');
+    const [students, setStudents] = useState([]);
+    const [attendance, setAttendance] = useState([]);
+    
+    // Scanner States
+    const [isScanning, setIsScanning] = useState(false);
+    const [scanMode, setScanMode] = useState('Masuk');
+    const [lastScanned, setLastScanned] = useState(null);
+    const [toastMessage, setToastMessage] = useState(null);
+
+    // Late Handling States
+    const [showLateForm, setShowLateForm] = useState(false);
+    const [lateStudent, setLateStudent] = useState(null);
+    const [lateReason, setLateReason] = useState("");
+    const [lateAction, setLateAction] = useState("");
+
+    // Teacher Sakit/Izin States
+    const [showTeacherForm, setShowTeacherForm] = useState(false);
+    const [teacherFormType, setTeacherFormType] = useState("");
+    const [selectedClass, setSelectedClass] = useState("");
+    const [selectedStudent, setSelectedStudent] = useState("");
+
+    // UI States
+    const [selectedStudentDetail, setSelectedStudentDetail] = useState(null);
+    const [showMasterQR, setShowMasterQR] = useState(false);
+    
+    // Report States
+    const [reportClass, setReportClass] = useState('Semua Kelas');
+    const [reportMonth, setReportMonth] = useState(new Date().getMonth());
+
+    const scannerRef = useRef(null);
+    const scannerStateRef = useRef(false); 
+    const scannerBusyRef = useRef(false); 
+
+    useEffect(() => {
+        // Load PDF & Canvas libraries
+        const loadScript = (id, src) => new Promise((resolve) => {
+            if (document.getElementById(id)) return resolve();
+            const script = document.createElement('script');
+            script.id = id;
+            script.src = src;
+            script.onload = resolve;
+            document.head.appendChild(script);
+        });
+
+        const loadPDFLibs = async () => {
+            await loadScript('html2canvas-script', "https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js");
+            await loadScript('jspdf-script', "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js");
+            await loadScript('jspdf-autotable-script', "https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js");
+        };
+        loadPDFLibs();
+    }, []);
+
+    // Autentikasi Firebase
+    useEffect(() => {
+        const initAuth = async () => {
+            try {
+                await signInAnonymously(auth);
+            } catch (error) {
+                console.error("Auth error:", error);
+            }
+        };
+        initAuth();
+        const unsubscribe = onAuthStateChanged(auth, setUser);
+        return () => unsubscribe();
+    }, []);
+
+    // Memantau Data Real-time dari Firestore Database
+    useEffect(() => {
+        if (!user) return;
+        setIsCloudSyncing(true);
+
+        const studentsRef = collection(db, 'students');
+        const unsubStudents = onSnapshot(studentsRef, (snapshot) => {
+            const s = [];
+            snapshot.forEach(doc => s.push(doc.data()));
+            setStudents(s);
+            setIsCloudSyncing(false);
+        }, (err) => { console.error("Firestore Students Error:", err); setIsCloudSyncing(false); });
+
+        const attendanceRef = collection(db, 'attendance');
+        const unsubAttendance = onSnapshot(attendanceRef, (snapshot) => {
+            const a = [];
+            snapshot.forEach(doc => a.push(doc.data()));
+            setAttendance(a.sort((x, y) => parseInt(y.id) - parseInt(x.id)));
+        }, (err) => console.error("Firestore Attendance Error:", err));
+
+        return () => { unsubStudents(); unsubAttendance(); };
+    }, [user]);
+
+    const showToast = useCallback((message, type = 'info') => {
+        setToastMessage({ message, type });
+        setTimeout(() => setToastMessage(null), 3000);
+    }, []);
+
+    const speak = useCallback((text) => {
+        if ('speechSynthesis' in window) {
+            const utterance = new SpeechSynthesisUtterance(text);
+            utterance.lang = 'id-ID';
+            window.speechSynthesis.speak(utterance);
+        }
+    }, []);
+
+    const beep = useCallback(() => {
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const oscillator = audioCtx.createOscillator();
+        const gainNode = audioCtx.createGain();
+        oscillator.connect(gainNode);
+        gainNode.connect(audioCtx.destination);
+        oscillator.type = 'sine';
+        oscillator.frequency.setValueAtTime(800, audioCtx.currentTime);
+        gainNode.gain.setValueAtTime(0.1, audioCtx.currentTime);
+        oscillator.start();
+        oscillator.stop(audioCtx.currentTime + 0.1);
+    }, []);
+
+    const waitForScanner = async () => {
+        while (scannerBusyRef.current) {
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+    };
+
+    useEffect(() => {
+        if (activeTab !== 'scanner' && scannerStateRef.current) {
+            stopScanner();
+        }
+    }, [activeTab]);
+
+    const startScanner = async () => {
+        if (!window.Html5Qrcode) {
+            const script = document.createElement('script');
+            script.src = "https://unpkg.com/html5-qrcode";
+            script.onload = () => initScanner();
+            document.head.appendChild(script);
+        } else {
+            initScanner();
+        }
+    };
+
+    const initScanner = async () => {
+        await waitForScanner();
+        if (scannerStateRef.current) return; 
+        
+        scannerBusyRef.current = true;
+        try {
+            if (!scannerRef.current) {
+                scannerRef.current = new window.Html5Qrcode("qr-reader");
+            }
+            
+            await scannerRef.current.start(
+                { facingMode: "environment" },
+                { fps: 15, qrbox: { width: 250, height: 250 } },
+                onScanSuccess,
+                (errorMessage) => {} 
+            );
+            
+            scannerStateRef.current = true;
+            setIsScanning(true);
+        } catch (error) {
+            console.error("Scanner Setup Error:", error);
+            showToast("Kamera tidak dapat diakses. Pastikan izin kamera aktif.", "error");
+            scannerStateRef.current = false;
+            setIsScanning(false);
+        } finally {
+            scannerBusyRef.current = false;
+        }
+    };
+
+    const stopScanner = async () => {
+        await waitForScanner();
+        if (!scannerStateRef.current) {
+            setIsScanning(false);
+            return;
+        }
+        
+        scannerBusyRef.current = true;
+        setIsScanning(false); 
+        
+        try {
+            if (scannerRef.current) {
+                await scannerRef.current.stop();
+            }
+            scannerStateRef.current = false;
+        } catch (err) {
+            console.error("Error stopping scanner", err);
+            scannerStateRef.current = false; 
+        } finally {
+            scannerBusyRef.current = false;
+        }
+    };
+
+    const onScanSuccess = (decodedText) => {
+        if (lastScanned === decodedText) return;
+        
+        setLastScanned(decodedText);
+        setTimeout(() => setLastScanned(null), 3000); 
+        beep();
+
+        if (decodedText.startsWith("GURU-")) {
+            const type = decodedText.split("-")[1];
+            if (type === "SAKIT" || type === "IZIN") {
+                stopScanner();
+                setTeacherFormType(type === "SAKIT" ? "Sakit" : "Izin");
+                setShowTeacherForm(true);
+            } else if (type === "MASUK" || type === "PULANG") {
+                setScanMode(type === "MASUK" ? "Masuk" : "Pulang");
+                showToast(`Mode diubah ke: ${type}`, "success");
+            }
+            return;
+        }
+
+        const student = students.find(s => s.id === decodedText);
+        if (!student) {
+            showToast("Siswa tidak terdaftar!", "error");
+            speak("Siswa tidak terdaftar");
+            return;
+        }
+
+        processStudentAttendance(student, null);
+    };
+
+    const processStudentAttendance = async (student, forcedStatus = null) => {
+        if (!user) {
+            showToast("Sistem belum tersambung ke Cloud", "error");
+            return;
+        }
+
+        const now = new Date();
+        const timeString = now.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+        const dateString = now.toLocaleDateString('id-ID', { year: 'numeric', month: 'long', day: 'numeric' });
+        const hour = now.getHours();
+        const minute = now.getMinutes();
+
+        let status = "Hadir";
+        
+        if (forcedStatus) {
+            status = forcedStatus;
+        } else if (scanMode === 'Masuk') {
+            const timeValue = hour * 60 + minute;
+            if (timeValue <= 7 * 60 + 15) status = "Hadir";
+            else if (timeValue <= 7 * 60 + 20) status = "Terlambat 1";
+            else status = "Terlambat 2";
+        }
+
+        const existingRecord = attendance.find(
+            a => a.studentId === student.id && a.date === dateString
+        );
+
+        if (scanMode === 'Masuk' || forcedStatus) {
+            if (existingRecord && existingRecord.timeIn) {
+                showToast("Siswa sudah absen masuk hari ini", "warning");
+                return;
+            }
+
+            if (status.includes("Terlambat")) {
+                stopScanner();
+                setLateStudent({ ...student, status, timeIn: timeString, date: dateString });
+                setLateReason("");
+                setLateAction("");
+                setShowLateForm(true);
+                return; 
+            }
+
+            const newRecord = {
+                id: Date.now().toString(),
+                studentId: student.id,
+                studentName: student.name,
+                studentClass: student.class,
+                date: dateString,
+                timeIn: timeString,
+                timeOut: "-",
+                status: status,
+                reason: "",
+                action: ""
+            };
+            
+            await setDoc(doc(db, 'attendance', newRecord.id), newRecord);
+            showToast(`${student.name} absen tercatat`, "success");
+            speak(`${student.name}, ${status}`);
+
+        } else if (scanMode === 'Pulang') {
+            if (!existingRecord) {
+                showToast("Siswa belum absen masuk hari ini", "warning");
+                return;
+            }
+            if (existingRecord.timeOut !== "-") {
+                showToast("Siswa sudah absen pulang", "warning");
+                return;
+            }
+
+            await updateDoc(doc(db, 'attendance', existingRecord.id), {
+                timeOut: timeString
+            });
+            showToast(`${student.name} berhasil absen pulang`, "success");
+            speak(`${student.name}, Pulang`);
+        }
+    };
+
+    const saveLateForm = async () => {
+        if (lateStudent && user) {
+            const newRecord = {
+                id: Date.now().toString(),
+                studentId: lateStudent.id,
+                studentName: lateStudent.name,
+                studentClass: lateStudent.class,
+                date: lateStudent.date,
+                timeIn: lateStudent.timeIn,
+                timeOut: "-",
+                status: lateStudent.status,
+                reason: lateReason,
+                action: lateAction
+            };
+
+            await setDoc(doc(db, 'attendance', newRecord.id), newRecord);
+            showToast(`${lateStudent.name} absen tercatat`, "success");
+
+            let sentence = `${lateStudent.name}, ${lateStudent.status}`;
+            if (lateReason && lateAction) {
+                sentence += ` karena ${lateReason}, konsekuensinya ${lateAction}`;
+            } else if (lateReason) {
+                sentence += ` karena ${lateReason}`;
+            } else if (lateAction) {
+                sentence += `, konsekuensinya ${lateAction}`;
+            } else {
+                sentence += ` berhasil disimpan`;
+            }
+
+            speak(sentence);
+            setShowLateForm(false);
+            setLateStudent(null);
+            setTimeout(() => startScanner(), 500); 
+        }
+    };
+
+    const saveTeacherForm = () => {
+        if (!selectedStudent || !selectedClass) {
+            showToast("Pilih kelas dan siswa terlebih dahulu!", "warning");
+            return;
+        }
+
+        const student = students.find(s => s.id === selectedStudent);
+        if (student) {
+            processStudentAttendance(student, teacherFormType);
+            setShowTeacherForm(false);
+            setSelectedStudent("");
+            setSelectedClass("");
+            setTimeout(() => startScanner(), 500); 
+        }
+    };
+
+    const downloadExcelTemplate = () => {
+        const xml = `<?xml version="1.0"?>
+        <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+         xmlns:o="urn:schemas-microsoft-com:office:office"
+         xmlns:x="urn:schemas-microsoft-com:office:excel"
+         xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+         <Worksheet ss:Name="Data Siswa">
+          <Table>
+           <Row>
+            <Cell><Data ss:Type="String">NISN</Data></Cell>
+            <Cell><Data ss:Type="String">Nama Siswa</Data></Cell>
+            <Cell><Data ss:Type="String">Kelas</Data></Cell>
+           </Row>
+           <Row>
+            <Cell><Data ss:Type="String">0012345678</Data></Cell>
+            <Cell><Data ss:Type="String">Budi Setiawan</Data></Cell>
+            <Cell><Data ss:Type="String">X Abdurrahman Bin Auf</Data></Cell>
+           </Row>
+          </Table>
+         </Worksheet>
+        </Workbook>`;
+        
+        const blob = new Blob([xml], { type: 'application/vnd.ms-excel' });
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = "Template_Siswa.xls";
+        link.click();
+    };
+
+    const handleFileUpload = async (e) => {
+        const file = e.target.files[0];
+        if (!file || !user) return;
+
+        const reader = new FileReader();
+        reader.onload = async (event) => {
+            const text = event.target.result;
+            const rows = text.split('\n');
+            const newStudents = [];
+
+            for (let i = 1; i < rows.length; i++) {
+                const row = rows[i].trim();
+                if (!row) continue;
+                
+                const separator = row.includes(';') ? ';' : ',';
+                const cols = row.split(separator).map(col => col.replace(/['"]+/g, '').trim());
+                
+                if (cols.length >= 3 && cols[0]) {
+                    newStudents.push({
+                        id: cols[0],
+                        name: cols[1],
+                        class: cols[2]
+                    });
+                }
+            }
+
+            if (newStudents.length > 0) {
+                setIsCloudSyncing(true);
+                showToast(`Menyimpan ${newStudents.length} siswa ke Cloud...`, 'info');
+                
+                try {
+                    for (const s of students) {
+                        await deleteDoc(doc(db, 'students', s.id));
+                    }
+                    for (const s of newStudents) {
+                        await setDoc(doc(db, 'students', s.id), s);
+                    }
+                    showToast(`${newStudents.length} siswa berhasil tersinkronisasi di Cloud`, 'success');
+                } catch (err) {
+                    showToast('Gagal sinkronisasi data ke Cloud', 'error');
+                }
+                setIsCloudSyncing(false);
+            } else {
+                showToast('Format file tidak valid atau kosong', 'error');
+            }
+        };
+        reader.readAsText(file);
+        e.target.value = null; 
+    };
+
+    const exportReportCsv = (classFilter = "Semua Kelas", singleStudentId = null) => {
+        let filtered = attendance;
+        let filename = "Laporan_Absensi.csv";
+
+        if (singleStudentId) {
+            filtered = attendance.filter(a => a.studentId === singleStudentId);
+            if (filtered.length > 0) filename = `Laporan_${filtered[0].studentName}.csv`;
+        } else if (classFilter !== "Semua Kelas") {
+            filtered = attendance.filter(a => a.studentClass === classFilter);
+            filename = `Laporan_Absensi_${classFilter}.csv`;
+        }
+
+        const headers = ["Tanggal", "NISN", "Nama", "Kelas", "Jam Masuk", "Jam Pulang", "Status", "Alasan Keterlambatan", "Tindakan"];
+        const rows = filtered.map(a => [
+            a.date, 
+            `"${a.studentId}"`, 
+            `"${a.studentName}"`, 
+            `"${a.studentClass}"`, 
+            a.timeIn, 
+            a.timeOut, 
+            a.status,
+            `"${a.reason || '-'}"`,
+            `"${a.action || '-'}"`
+        ]);
+
+        const csvContent = [headers.join(","), ...rows.map(e => e.join(","))].join("\n");
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = filename;
+        link.click();
+        showToast("Laporan CSV berhasil diunduh!", "success");
+    };
+
+    const exportReportPDF = async (classFilter = "Semua Kelas", singleStudentId = null) => {
+        if (attendance.length === 0) {
+            showToast("Tidak ada data laporan untuk dicetak", "warning");
+            return;
+        }
+
+        if (!window.jspdf || !window.jspdf.jsPDF.API.autoTable || !window.html2canvas) {
+            showToast("Sedang memuat modul PDF. Coba beberapa detik lagi.", "warning");
+            return;
+        }
+
+        showToast("Sedang menyiapkan PDF...", "info");
+        
+        try {
+            let filtered = attendance;
+            let title = `Laporan Kehadiran - ${classFilter}`;
+            let filename = `Laporan_${classFilter.replace(/\s+/g, '_')}.pdf`;
+
+            if (singleStudentId) {
+                filtered = attendance.filter(a => a.studentId === singleStudentId);
+                if (filtered.length > 0) {
+                    title = `Laporan Kehadiran Siswa - ${filtered[0].studentName}`;
+                    filename = `Laporan_${filtered[0].studentName.replace(/\s+/g, '_')}.pdf`;
+                }
+            } else if (classFilter !== "Semua Kelas") {
+                filtered = attendance.filter(a => a.studentClass === classFilter);
+            }
+
+            const currentMonthRecords = filtered.filter(record => {
+                const parts = record.date.split(' ');
+                let mIndex = -1;
+                if (parts.length >= 3) {
+                    const monthsList = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
+                    mIndex = monthsList.indexOf(parts[1]);
+                }
+                if (mIndex === -1) {
+                    const d = new Date(record.date);
+                    if (!isNaN(d)) mIndex = d.getMonth();
+                }
+                return mIndex === parseInt(reportMonth);
+            });
+            
+            if (currentMonthRecords.length === 0) {
+                showToast("Tidak ada data di bulan dan kelas ini.", "warning");
+                return;
+            }
+
+            const { jsPDF } = window.jspdf;
+            const doc = new jsPDF('p', 'mm', 'a4');
+            const months = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
+            const subtitle = `Bulan: ${months[reportMonth]} ${new Date().getFullYear()}`;
+            
+            doc.setFontSize(16);
+            doc.setTextColor(185, 28, 28);
+            doc.setFont("helvetica", "bold");
+            doc.text("SMA PLUS AL-ASHRI GLOBAL MANDIRI", 14, 20);
+            
+            doc.setFontSize(12);
+            doc.setTextColor(50, 50, 50);
+            doc.setFont("helvetica", "normal");
+            doc.text(title, 14, 28);
+            doc.text(subtitle, 14, 34);
+            
+            let finalY = 40;
+
+            const chartElement = document.getElementById('pie-chart-container');
+            if (chartElement && !singleStudentId) {
+                const canvas = await window.html2canvas(chartElement, { scale: 2, useCORS: true, backgroundColor: "#ffffff" });
+                const imgData = canvas.toDataURL('image/jpeg', 1.0);
+                doc.addImage(imgData, 'JPEG', 35, 40, 140, 90); 
+                finalY = 135;
+            } else if (singleStudentId) {
+                const statusCounts = currentMonthRecords.reduce((acc, curr) => {
+                    acc[curr.status] = (acc[curr.status] || 0) + 1;
+                    return acc;
+                }, {});
+                let summaryText = "Ringkasan: ";
+                Object.keys(statusCounts).forEach(key => {
+                    summaryText += `${key} (${statusCounts[key]}), `;
+                });
+                doc.setFontSize(10);
+                doc.text(summaryText.slice(0, -2), 14, 42);
+                finalY = 50;
+            }
+
+            const tableData = currentMonthRecords.map(a => [
+                a.date, 
+                a.studentId,
+                a.studentName,
+                a.studentClass,
+                a.status, 
+                `${a.timeIn} - ${a.timeOut}`,
+                a.reason ? `${a.reason} (${a.action})` : '-'
+            ]);
+            
+            doc.autoTable({
+                startY: finalY,
+                head: [['Tanggal', 'NISN', 'Nama Siswa', 'Kelas', 'Status', 'Jam', 'Keterangan']],
+                body: tableData,
+                theme: 'grid',
+                headStyles: { fillColor: [220, 38, 38], textColor: [255,255,255], fontStyle: 'bold' }, 
+                styles: { fontSize: 9, cellPadding: 3 },
+                columnStyles: { 6: { cellWidth: 40 } }
+            });
+            
+            doc.save(filename);
+            showToast("Laporan PDF berhasil diunduh!", "success");
+        } catch (error) {
+            console.error(error);
+            showToast("Gagal membuat PDF. Coba kembali.", "error");
+        }
+    };
+
+    const downloadStudentCard = async (studentName, id) => {
+        const cardElement = document.getElementById(id);
+        if (!cardElement || !window.html2canvas) return;
+        
+        try {
+            const canvas = await window.html2canvas(cardElement, { scale: 3, useCORS: true, backgroundColor: null });
+            const link = document.createElement('a');
+            link.download = `Kartu_Pelajar_${studentName.replace(/\s+/g, '_')}.jpg`;
+            link.href = canvas.toDataURL('image/jpeg', 1.0);
+            link.click();
+        } catch (error) {
+            showToast("Gagal mengunduh gambar", "error");
+        }
+    };
+
+    const renderStudentDetailModal = () => {
+        if (!selectedStudentDetail) return null;
+        const student = selectedStudentDetail;
+        return (
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm" onClick={() => setSelectedStudentDetail(null)}>
+                <div className="bg-slate-100 rounded-3xl max-w-xl w-full flex flex-col max-h-[90vh]" onClick={(e) => e.stopPropagation()}>
+                    <div className="p-5 border-b border-slate-200 flex justify-between items-center bg-white rounded-t-3xl shrink-0">
+                        <h3 className="font-bold text-xl text-slate-800">Detail & ID Card Siswa</h3>
+                        <button onClick={() => setSelectedStudentDetail(null)} className="p-2 hover:bg-slate-100 rounded-full transition"><X className="w-6 h-6 text-slate-500"/></button>
+                    </div>
+                    
+                    <div className="p-6 overflow-y-auto flex-1">
+                        <div id={`card-${student.id}`} className="bg-white p-6 rounded-2xl shadow-md border-2 border-red-100 mx-auto max-w-sm mb-6 flex flex-col items-center text-center relative overflow-hidden">
+                            <div className="absolute top-0 left-0 right-0 h-4 bg-gradient-to-r from-red-600 to-orange-500"></div>
+                            <h4 className="font-black text-red-700 uppercase tracking-widest mt-2 mb-4 text-sm">SMA Plus Al-Ashri<br/>Global Mandiri</h4>
+                            <div className="bg-white p-2 rounded-xl shadow-sm border border-slate-100 mb-4">
+                                <img src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${student.id}`} alt="QR" className="w-32 h-32" />
+                            </div>
+                            <h2 className="text-xl font-bold text-slate-800 uppercase leading-tight">{student.name}</h2>
+                            <p className="text-red-600 font-bold mt-1 text-sm">{student.class}</p>
+                            <div className="mt-4 pt-3 border-t border-slate-100 w-full">
+                                <p className="text-slate-400 text-xs font-mono">NISN: {student.id}</p>
+                            </div>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2 justify-center mb-6">
+                            <button onClick={() => window.print()} className="px-4 py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl flex items-center gap-2"><Printer className="w-4 h-4"/> Cetak Kartu</button>
+                            <button onClick={() => downloadStudentCard(student.name, `card-${student.id}`)} className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl flex items-center gap-2"><ImageIcon className="w-4 h-4"/> Unduh JPG</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        );
+    };
+
+    const renderScanner = () => (
+        <div className={`flex flex-col md:flex-row gap-6 ${activeTab === 'scanner' ? 'block' : 'hidden'}`}>
+            <div className="w-full md:w-1/3 flex flex-col gap-4">
+                <div className="bg-white p-6 rounded-3xl shadow-xl border border-slate-100 relative overflow-hidden">
+                    <div className="absolute top-0 right-0 p-4 opacity-10">
+                        <Camera className="w-24 h-24" />
+                    </div>
+                    <h2 className="text-2xl font-black text-slate-800 mb-2 relative z-10">Kamera Scanner</h2>
+                    <p className="text-slate-500 mb-6 text-sm relative z-10">Scan barcode murid atau barcode Guru untuk akses khusus.</p>
+                    
+                    <button 
+                        onClick={isScanning ? stopScanner : startScanner}
+                        className={`w-full py-4 rounded-xl font-bold text-white transition-all transform hover:scale-[1.02] shadow-lg flex items-center justify-center gap-2 relative z-10 ${
+                            isScanning ? 'bg-slate-800 hover:bg-slate-900' : 'bg-gradient-to-r from-orange-500 to-red-600 hover:from-orange-600 hover:to-red-700 shadow-red-500/30'
+                        }`}
+                    >
+                        <QrCode className="w-5 h-5" />
+                        {isScanning ? 'Hentikan Pemindai' : 'Mulai Pemindai (Aktifkan Suara)'}
+                    </button>
+                    
+                    <button 
+                        onClick={() => setShowMasterQR(true)}
+                        className="w-full mt-3 py-3 rounded-xl font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-all flex items-center justify-center gap-2 relative z-10"
+                    >
+                        Tampilkan Master Barcode Guru
+                    </button>
+                </div>
+
+                <div className="bg-white p-6 rounded-3xl shadow-xl border border-slate-100">
+                    <h3 className="font-bold text-slate-800 mb-4 flex items-center gap-2">
+                        <Activity className="w-5 h-5 text-red-500" /> Mode Saat Ini
+                    </h3>
+                    <div className="flex bg-slate-100 p-1 rounded-xl">
+                        <button 
+                            onClick={() => { setScanMode('Masuk'); showToast('Mode Masuk Aktif'); }}
+                            className={`flex-1 py-2 rounded-lg font-bold text-sm transition ${scanMode === 'Masuk' ? 'bg-white shadow text-orange-600' : 'text-slate-500 hover:text-slate-700'}`}
+                        >
+                            Masuk
+                        </button>
+                        <button 
+                            onClick={() => { setScanMode('Pulang'); showToast('Mode Pulang Aktif'); }}
+                            className={`flex-1 py-2 rounded-lg font-bold text-sm transition ${scanMode === 'Pulang' ? 'bg-white shadow text-red-600' : 'text-slate-500 hover:text-slate-700'}`}
+                        >
+                            Pulang
+                        </button>
+                    </div>
+                    
+                    {lastScanned && (
+                        <div className="mt-4 p-4 bg-slate-50 rounded-xl border border-slate-100 text-sm break-all font-mono text-slate-600">
+                            Scan Terakhir: {lastScanned}
+                        </div>
+                    )}
+                </div>
+            </div>
+
+            <div className="w-full md:w-2/3 relative z-0">
+                <div className="bg-slate-900 rounded-3xl shadow-xl overflow-hidden min-h-[400px] flex items-center justify-center relative border-4 border-slate-800">
+                    {!isScanning && (
+                        <div className="text-center absolute inset-0 flex flex-col items-center justify-center z-20 bg-slate-900 pointer-events-none">
+                            <Camera className="w-16 h-16 text-slate-700 mb-4 mx-auto" />
+                            <p className="text-slate-400 font-medium">Kamera tidak aktif</p>
+                            <p className="text-slate-500 text-sm mt-1">Tekan "Mulai Pemindai" untuk absensi</p>
+                        </div>
+                    )}
+                    
+                    <div id="qr-reader" className={`w-full max-w-lg mx-auto ${isScanning ? 'opacity-100 z-10' : 'opacity-0 z-0 absolute'}`}></div>
+                </div>
+            </div>
+        </div>
+    );
+
+    const renderStudents = () => (
+        <div className="space-y-6">
+            <div className="bg-white p-6 rounded-3xl shadow-xl border border-slate-100 flex flex-col md:flex-row gap-4 justify-between items-start md:items-center">
+                <div>
+                    <h2 className="text-2xl font-black text-slate-800">Database Siswa</h2>
+                    <p className="text-slate-500 mt-1">Kelola data murid, import massal, dan cetak Kartu QR.</p>
+                </div>
+                
+                <div className="flex flex-wrap gap-3">
+                    <button onClick={downloadExcelTemplate} className="px-5 py-2.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-700 font-bold rounded-xl transition flex items-center gap-2">
+                        <Download className="w-4 h-4" /> Template Excel
+                    </button>
+                    <label className="px-5 py-2.5 bg-gradient-to-r from-orange-500 to-red-600 hover:from-orange-600 hover:to-red-700 text-white font-bold rounded-xl transition cursor-pointer flex items-center gap-2 shadow-lg shadow-red-500/30">
+                        <Upload className="w-4 h-4" /> Import CSV
+                        <input type="file" accept=".csv" className="hidden" onChange={handleFileUpload} />
+                    </label>
+                </div>
+            </div>
+            <p className="text-xs text-slate-500 italic md:text-right px-2 -mt-4">*Isi data di Template Excel, lalu "Save As" ke format CSV untuk di-import.</p>
+
+            <div className="bg-white rounded-3xl shadow-xl border border-slate-100 overflow-hidden">
+                <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm min-w-[600px]">
+                        <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider">
+                            <tr>
+                                <th className="p-4 pl-6">NISN</th>
+                                <th className="p-4">Nama Lengkap</th>
+                                <th className="p-4">Kelas</th>
+                                <th className="p-4 pr-6 text-right">Aksi</th>
+                            </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                            {students.length === 0 ? (
+                                <tr>
+                                    <td colSpan="4" className="p-8 text-center text-slate-400">
+                                        Belum ada data siswa. Silakan import file CSV.
+                                    </td>
+                                </tr>
+                            ) : (
+                                students.map(student => (
+                                    <tr key={student.id} className="hover:bg-slate-50/50 transition">
+                                        <td className="p-4 pl-6 font-mono text-slate-500">{student.id}</td>
+                                        <td className="p-4 font-bold text-slate-800">{student.name}</td>
+                                        <td className="p-4 text-slate-600">
+                                            <span className="bg-slate-100 px-3 py-1 rounded-full text-xs font-semibold">{student.class}</span>
+                                        </td>
+                                        <td className="p-4 pr-6 text-right">
+                                            <button 
+                                                onClick={() => setSelectedStudentDetail(student)}
+                                                className="px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-600 font-bold rounded-lg transition text-xs flex items-center justify-end gap-1 ml-auto whitespace-nowrap"
+                                            >
+                                                <QrCode className="w-3 h-3" /> Lihat Kartu
+                                            </button>
+                                        </td>
+                                    </tr>
+                                ))
+                            )}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    );
+
+    const renderReports = () => {
+        const filteredAttendance = attendance.filter(record => {
+            const classMatch = reportClass === 'Semua Kelas' || record.studentClass === reportClass;
+            const parts = record.date.split(' ');
+            let mIndex = -1;
+            if (parts.length >= 3) {
+                const monthsList = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
+                mIndex = monthsList.indexOf(parts[1]);
+            }
+            if (mIndex === -1) {
+                const d = new Date(record.date);
+                if (!isNaN(d)) mIndex = d.getMonth();
+            }
+            return classMatch && (mIndex === parseInt(reportMonth));
+        });
+
+        const statusCounts = filteredAttendance.reduce((acc, curr) => {
+            acc[curr.status] = (acc[curr.status] || 0) + 1;
+            return acc;
+        }, {});
+
+        const chartData = Object.keys(statusCounts).map(status => ({
+            name: status,
+            total: statusCounts[status]
+        }));
+
+        const months = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
+
+        const PIE_COLORS = { 'Hadir': '#10b981', 'Terlambat 1': '#f59e0b', 'Terlambat 2': '#ea580c', 'Sakit': '#3b82f6', 'Izin': '#a855f7' };
+
+        const renderCustomizedLabel = ({ cx, cy, midAngle, innerRadius, outerRadius, percent }) => {
+            const radius = innerRadius + (outerRadius - innerRadius) * 0.5;
+            const x = cx + radius * Math.cos(-midAngle * Math.PI / 180);
+            const y = cy + radius * Math.sin(-midAngle * Math.PI / 180);
+            return (
+                <text x={x} y={y} fill="white" textAnchor={x > cx ? 'start' : 'end'} dominantBaseline="central" className="font-bold text-[11px]">
+                    {`${(percent * 100).toFixed(0)}%`}
+                </text>
+            );
+        };
+
+        return (
+            <div className="space-y-6">
+                <div className="bg-white rounded-3xl shadow-xl border border-slate-100 overflow-hidden">
+                    <div className="p-6 border-b border-slate-100 flex flex-col md:flex-row gap-4 justify-between items-start md:items-center">
+                        <div>
+                            <h2 className="text-2xl font-black text-slate-800">Laporan Kehadiran</h2>
+                            <p className="text-slate-500 mt-1">Pantau persentase dan cetak PDF/CSV.</p>
+                        </div>
+                        
+                        <div className="flex flex-wrap gap-3 w-full md:w-auto">
+                            <select 
+                                className="bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-4 py-2.5 outline-none focus:border-red-500 font-medium flex-1 md:flex-none"
+                                value={reportMonth}
+                                onChange={(e) => setReportMonth(e.target.value)}
+                            >
+                                {months.map((m, i) => <option key={i} value={i}>{m}</option>)}
+                            </select>
+                            
+                            <select 
+                                className="bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-4 py-2.5 outline-none focus:border-red-500 font-medium flex-1 md:flex-none"
+                                value={reportClass}
+                                onChange={(e) => setReportClass(e.target.value)}
+                            >
+                                <option value="Semua Kelas">Semua Kelas</option>
+                                {CLASSES.map(c => <option key={c} value={c}>{c}</option>)}
+                            </select>
+
+                            <div className="flex gap-2 w-full md:w-auto">
+                                <button 
+                                    onClick={() => exportReportCsv(reportClass)}
+                                    className="flex-1 md:flex-none px-4 py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl transition flex items-center justify-center gap-2 shadow-lg"
+                                >
+                                    <Download className="w-4 h-4" /> CSV
+                                </button>
+                                <button 
+                                    onClick={() => exportReportPDF(reportClass)}
+                                    className="flex-1 md:flex-none px-5 py-2.5 bg-gradient-to-r from-red-600 to-red-500 hover:from-red-700 text-white font-bold rounded-xl transition flex items-center justify-center gap-2 shadow-lg shadow-red-500/30"
+                                >
+                                    <FileText className="w-4 h-4" /> PDF
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="p-6">
+                        {chartData.length > 0 ? (
+                            <div id="pie-chart-container" className="h-[350px] w-full flex flex-col bg-white">
+                                <h3 className="text-center font-bold text-slate-800 mb-2">Persentase Kehadiran ({months[reportMonth]})</h3>
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <PieChart>
+                                        <Pie data={chartData} cx="50%" cy="50%" labelLine={false} label={renderCustomizedLabel} outerRadius={120} dataKey="total" isAnimationActive={false}>
+                                            {chartData.map((entry, index) => <Cell key={`cell-${index}`} fill={PIE_COLORS[entry.name] || '#94a3b8'} />)}
+                                        </Pie>
+                                        <Tooltip formatter={(value, name) => [`${value} Data`, name]} />
+                                        <Legend verticalAlign="bottom" height={36} />
+                                    </PieChart>
+                                </ResponsiveContainer>
+                            </div>
+                        ) : (
+                            <div className="h-72 flex items-center justify-center text-slate-400">
+                                <p>Belum ada data di bulan dan kelas ini.</p>
+                            </div>
+                        )}
+                    </div>
+                </div>
+
+                <div className="bg-white rounded-3xl shadow-xl border border-slate-100 overflow-hidden">
+                    <div className="p-6 border-b border-slate-100">
+                        <h3 className="font-bold text-lg text-slate-800">Riwayat Detail Bulan {months[reportMonth]}</h3>
+                    </div>
+                    <div className="overflow-x-auto">
+                        <table className="w-full text-left text-sm min-w-[800px]">
+                            <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider">
+                                <tr>
+                                    <th className="p-4 pl-6">Tanggal</th>
+                                    <th className="p-4">NISN</th>
+                                    <th className="p-4">Nama Siswa</th>
+                                    <th className="p-4">Status</th>
+                                    <th className="p-4">Jam</th>
+                                    <th className="p-4">Keterangan</th>
+                                    <th className="p-4 pr-6 text-right">Aksi</th>
+                                </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                                {filteredAttendance.map(record => (
+                                    <tr key={record.id} className="hover:bg-slate-50/50">
+                                        <td className="p-4 pl-6 text-slate-600 font-medium whitespace-nowrap">{record.date}</td>
+                                        <td className="p-4 font-mono text-slate-500">{record.studentId}</td>
+                                        <td className="p-4 font-bold text-slate-800">
+                                            {record.studentName}
+                                            <div className="text-xs font-normal text-slate-400">{record.studentClass}</div>
+                                        </td>
+                                        <td className="p-4">
+                                            <span className={`inline-block px-3 py-1 rounded-full text-xs font-bold ${
+                                                record.status === 'Hadir' ? 'bg-emerald-100 text-emerald-700' :
+                                                record.status.includes('Terlambat') ? 'bg-orange-100 text-orange-700' :
+                                                'bg-blue-100 text-blue-700'
+                                            }`}>
+                                                {record.status}
+                                            </span>
+                                        </td>
+                                        <td className="p-4 text-slate-600 font-mono whitespace-nowrap">
+                                            {record.timeIn} - {record.timeOut}
+                                        </td>
+                                        <td className="p-4 text-xs max-w-[200px]">
+                                            {record.reason && <p><span className="font-bold text-slate-700">Alasan:</span> {record.reason}</p>}
+                                            {record.action && <p><span className="font-bold text-slate-700">Aksi:</span> {record.action}</p>}
+                                        </td>
+                                        <td className="p-4 pr-6 text-right flex justify-end gap-2">
+                                            <button onClick={() => exportReportCsv("Semua Kelas", record.studentId)} className="p-2 bg-slate-100 text-slate-600 hover:bg-slate-200 font-bold rounded-lg transition flex items-center justify-center" title="Unduh CSV">
+                                                <Download className="w-4 h-4" />
+                                            </button>
+                                            <button onClick={() => exportReportPDF("Semua Kelas", record.studentId)} className="px-3 py-2 bg-red-100 text-red-700 hover:bg-red-200 font-bold rounded-lg transition text-xs flex items-center justify-center gap-1" title="Cetak PDF Individu">
+                                                <FileText className="w-4 h-4" /> PDF
+                                            </button>
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        );
+    };
+
+    return (
+        <div className="min-h-screen bg-slate-50 font-sans text-slate-800 pb-20 overflow-x-hidden w-full">
+            {/* Header */}
+            <header className="bg-gradient-to-r from-red-800 via-red-700 to-orange-600 pt-12 pb-6 px-4 md:px-6 text-center text-white shadow-lg relative overflow-hidden">
+                <div className="absolute inset-0 opacity-10 bg-[radial-gradient(circle_at_center,_var(--tw-gradient-stops))] from-white via-transparent to-transparent"></div>
+                
+                {/* Cloud Indicator */}
+                <div className="absolute top-4 right-4 flex items-center gap-2 bg-black/20 backdrop-blur-md px-3 py-1.5 rounded-full text-xs font-medium">
+                    {user ? (
+                        <>
+                            <Cloud className={`w-4 h-4 ${isCloudSyncing ? 'text-blue-300 animate-pulse' : 'text-emerald-400'}`} />
+                            <span className="hidden sm:inline">Tersinkronisasi Cloud</span>
+                        </>
+                    ) : (
+                        <>
+                            <CloudOff className="w-4 h-4 text-red-300" />
+                            <span className="hidden sm:inline">Offline</span>
+                        </>
+                    )}
+                </div>
+
+                <div className="relative z-10 max-w-4xl mx-auto flex flex-col items-center">
+                    <div className="bg-white/20 p-3 rounded-2xl backdrop-blur-sm mb-4">
+                        <Users className="w-10 h-10 text-white" />
+                    </div>
+                    <h1 className="text-2xl md:text-4xl font-black tracking-tight drop-shadow-md">
+                        Absen Kehadiran
+                    </h1>
+                    <h2 className="text-lg md:text-2xl font-semibold mt-1 text-red-100 drop-shadow-sm">
+                        SMA PLUS AL-ASHRI GLOBAL MANDIRI
+                    </h2>
+                </div>
+            </header>
+
+            {/* Main Content Area */}
+            <main className="max-w-6xl mx-auto px-2 sm:px-6 -mt-6 relative z-20 w-full">
+                <div className="bg-white/70 backdrop-blur-md rounded-2xl p-2 flex gap-2 shadow-sm border border-slate-200/60 mb-8 overflow-x-auto snap-x hide-scrollbar">
+                    <button 
+                        onClick={() => setActiveTab('scanner')}
+                        className={`flex-1 min-w-[120px] snap-center px-4 md:px-6 py-3 rounded-xl font-bold flex flex-col md:flex-row items-center justify-center gap-1 md:gap-2 transition whitespace-nowrap text-sm md:text-base ${
+                            activeTab === 'scanner' ? 'bg-white text-red-600 shadow-md border border-slate-100' : 'text-slate-500 hover:bg-white/50'
+                        }`}
+                    >
+                        <QrCode className="w-5 h-5" /> Scanner
+                    </button>
+                    <button 
+                        onClick={() => setActiveTab('students')}
+                        className={`flex-1 min-w-[120px] snap-center px-4 md:px-6 py-3 rounded-xl font-bold flex flex-col md:flex-row items-center justify-center gap-1 md:gap-2 transition whitespace-nowrap text-sm md:text-base ${
+                            activeTab === 'students' ? 'bg-white text-red-600 shadow-md border border-slate-100' : 'text-slate-500 hover:bg-white/50'
+                        }`}
+                    >
+                        <UserCheck className="w-5 h-5" /> Siswa
+                    </button>
+                    <button 
+                        onClick={() => setActiveTab('reports')}
+                        className={`flex-1 min-w-[120px] snap-center px-4 md:px-6 py-3 rounded-xl font-bold flex flex-col md:flex-row items-center justify-center gap-1 md:gap-2 transition whitespace-nowrap text-sm md:text-base ${
+                            activeTab === 'reports' ? 'bg-white text-red-600 shadow-md border border-slate-100' : 'text-slate-500 hover:bg-white/50'
+                        }`}
+                    >
+                        <FileText className="w-5 h-5" /> Laporan
+                    </button>
+                </div>
+
+                {renderScanner()}
+                {activeTab === 'students' && renderStudents()}
+                {activeTab === 'reports' && renderReports()}
+            </main>
+
+            {/* Modal: Late Form */}
+            {showLateForm && lateStudent && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm" onClick={() => setShowLateForm(false)}>
+                    <div className="bg-white rounded-3xl p-6 md:p-8 max-w-md w-full shadow-2xl border-t-8 border-red-500 max-h-[90vh] overflow-y-auto flex flex-col" onClick={e => e.stopPropagation()}>
+                        <div className="flex items-center gap-3 mb-6 text-red-600 shrink-0">
+                            <Clock className="w-8 h-8" />
+                            <h3 className="font-black text-xl md:text-2xl">Siswa Terlambat!</h3>
+                        </div>
+                        
+                        <div className="bg-red-50 p-4 rounded-xl border border-red-100 mb-6 shrink-0">
+                            <p className="font-bold text-slate-800 text-lg">{lateStudent.name}</p>
+                            <p className="text-slate-600">{lateStudent.class}</p>
+                            <div className="mt-2 flex gap-2">
+                                <span className="bg-red-200 text-red-800 px-2 py-1 rounded text-xs font-bold">{lateStudent.status}</span>
+                                <span className="bg-slate-200 text-slate-700 px-2 py-1 rounded text-xs font-mono">{lateStudent.timeIn}</span>
+                            </div>
+                        </div>
+
+                        <div className="space-y-4 flex-1">
+                            <div>
+                                <label className="block text-sm font-bold text-slate-700 mb-1">Alasan Keterlambatan</label>
+                                <textarea 
+                                    className="w-full bg-slate-50 border border-slate-200 rounded-xl p-3 outline-none focus:border-red-500 min-h-[80px]"
+                                    placeholder="Contoh: Macet di jalan..."
+                                    value={lateReason}
+                                    onChange={(e) => setLateReason(e.target.value)}
+                                ></textarea>
+                            </div>
+                            <div>
+                                <label className="block text-sm font-bold text-slate-700 mb-1">Tindakan / Konsekuensi</label>
+                                <textarea 
+                                    className="w-full bg-slate-50 border border-slate-200 rounded-xl p-3 outline-none focus:border-red-500 min-h-[80px]"
+                                    placeholder="Contoh: Membaca Surat Al-Mulk..."
+                                    value={lateAction}
+                                    onChange={(e) => setLateAction(e.target.value)}
+                                ></textarea>
+                            </div>
+                        </div>
+
+                        <div className="mt-6 flex gap-3 shrink-0">
+                            <button onClick={() => setShowLateForm(false)} className="flex-1 py-3 rounded-xl font-bold text-slate-600 bg-slate-100 hover:bg-slate-200">
+                                Batal
+                            </button>
+                            <button onClick={saveLateForm} className="flex-1 py-3 rounded-xl font-bold text-white bg-red-600 hover:bg-red-700 shadow-lg shadow-red-500/30">
+                                Simpan
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Modal: Teacher Sakit/Izin Form */}
+            {showTeacherForm && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm" onClick={() => setShowTeacherForm(false)}>
+                    <div className="bg-white rounded-3xl p-6 md:p-8 max-w-md w-full shadow-2xl border-t-8 border-blue-500 max-h-[90vh] overflow-y-auto flex flex-col" onClick={e => e.stopPropagation()}>
+                        <div className="flex items-center gap-3 mb-6 text-blue-600 shrink-0">
+                            <UserCheck className="w-8 h-8" />
+                            <h3 className="font-black text-xl md:text-2xl">Input Siswa {teacherFormType}</h3>
+                        </div>
+                        
+                        <div className="space-y-5 flex-1">
+                            <div>
+                                <label className="block text-sm font-bold text-slate-700 mb-2">Pilih Kelas</label>
+                                <select 
+                                    className="w-full bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-4 py-3 outline-none focus:border-blue-500 font-medium"
+                                    value={selectedClass}
+                                    onChange={(e) => {
+                                        setSelectedClass(e.target.value);
+                                        setSelectedStudent(""); 
+                                    }}
+                                >
+                                    <option value="" disabled>-- Pilih Kelas --</option>
+                                    {CLASSES.map(c => <option key={c} value={c}>{c}</option>)}
+                                </select>
+                            </div>
+
+                            {selectedClass && (
+                                <div>
+                                    <label className="block text-sm font-bold text-slate-700 mb-2">Pilih Siswa</label>
+                                    <select 
+                                        className="w-full bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-4 py-3 outline-none focus:border-blue-500 font-medium"
+                                        value={selectedStudent}
+                                        onChange={(e) => setSelectedStudent(e.target.value)}
+                                    >
+                                        <option value="" disabled>-- Pilih Nama Siswa --</option>
+                                        {students.filter(s => s.class === selectedClass).map(s => (
+                                            <option key={s.id} value={s.id}>{s.name}</option>
+                                        ))}
+                                    </select>
+                                </div>
+                            )}
+                        </div>
+
+                        <div className="mt-8 flex gap-3 shrink-0">
+                            <button onClick={() => setShowTeacherForm(false)} className="flex-1 py-3 rounded-xl font-bold text-slate-600 bg-slate-100 hover:bg-slate-200">
+                                Batal
+                            </button>
+                            <button 
+                                onClick={saveTeacherForm} 
+                                disabled={!selectedStudent || !selectedClass}
+                                className="flex-1 py-3 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-700 shadow-lg shadow-blue-500/30 disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                                SAVE
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Modal: Master QR */}
+            {showMasterQR && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm" onClick={() => setShowMasterQR(false)}>
+                    <div className="bg-white rounded-3xl max-w-xl w-full flex flex-col max-h-[90vh]" onClick={(e) => e.stopPropagation()}>
+                        <div className="p-5 border-b border-slate-200 flex justify-between items-center bg-white rounded-t-3xl shrink-0">
+                            <h3 className="font-bold text-xl text-slate-800">Master Barcode Guru</h3>
+                            <button onClick={() => setShowMasterQR(false)} className="p-2 hover:bg-slate-100 rounded-full transition"><X className="w-6 h-6 text-slate-500"/></button>
+                        </div>
+                        <div className="p-6 overflow-y-auto flex-1">
+                            <p className="text-slate-500 text-center text-sm md:text-base mb-6">Silakan dicetak. Scan barcode ini di kamera untuk mengubah mode dengan cepat atau memasukkan siswa sakit/izin.</p>
+                            <div className="grid grid-cols-2 gap-3 md:gap-4">
+                                <div className="text-center p-3 md:p-4 border border-slate-200 rounded-xl shadow-sm">
+                                    <h4 className="font-bold text-blue-600 text-xs md:text-sm mb-2">MODE SAKIT</h4>
+                                    <img src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=GURU-SAKIT`} alt="Sakit" className="mx-auto border border-slate-100 rounded w-full max-w-[120px]" />
+                                </div>
+                                <div className="text-center p-3 md:p-4 border border-slate-200 rounded-xl shadow-sm">
+                                    <h4 className="font-bold text-purple-600 text-xs md:text-sm mb-2">MODE IZIN</h4>
+                                    <img src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=GURU-IZIN`} alt="Izin" className="mx-auto border border-slate-100 rounded w-full max-w-[120px]" />
+                                </div>
+                                <div className="text-center p-3 md:p-4 border border-slate-200 rounded-xl shadow-sm">
+                                    <h4 className="font-bold text-orange-600 text-xs md:text-sm mb-2">MODE MASUK</h4>
+                                    <img src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=GURU-MASUK`} alt="Masuk" className="mx-auto border border-slate-100 rounded w-full max-w-[120px]" />
+                                </div>
+                                <div className="text-center p-3 md:p-4 border border-slate-200 rounded-xl shadow-sm">
+                                    <h4 className="font-bold text-red-600 text-xs md:text-sm mb-2">MODE PULANG</h4>
+                                    <img src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=GURU-PULANG`} alt="Pulang" className="mx-auto border border-slate-100 rounded w-full max-w-[120px]" />
+                                </div>
+                            </div>
+                            <button onClick={() => window.print()} className="w-full mt-6 px-4 py-3 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl flex items-center justify-center gap-2"><Printer className="w-5 h-5"/> Cetak Semua Barcode</button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {renderStudentDetailModal()}
+
+            {/* Toast Notification */}
+            {toastMessage && (
+                <div className="fixed bottom-6 left-1/2 transform -translate-x-1/2 z-50 animate-bounce w-max max-w-[90vw]">
+                    <div className={`px-4 md:px-6 py-3 rounded-full shadow-2xl font-bold flex items-center gap-2 text-white text-sm md:text-base ${
+                        toastMessage.type === 'error' ? 'bg-red-500' :
+                        toastMessage.type === 'warning' ? 'bg-orange-500' :
+                        'bg-slate-800'
+                    }`}>
+                        {toastMessage.type === 'error' ? <XCircle className="w-5 h-5 shrink-0" /> : 
+                         toastMessage.type === 'warning' ? <AlertCircle className="w-5 h-5 shrink-0" /> : 
+                         <CheckCircle className="w-5 h-5 text-emerald-400 shrink-0" />}
+                        <span className="truncate">{toastMessage.message}</span>
+                    </div>
+                </div>
+            )}
+            
+            <style>{`
+                .hide-scrollbar::-webkit-scrollbar { display: none; }
+                .hide-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+            `}</style>
+        </div>
+    );
+}
